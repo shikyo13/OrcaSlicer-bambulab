@@ -64,6 +64,8 @@ protected:
 
     static void bambu_log(void *ctx, int level, tchar const *msg);
 
+    void PlayThreadGuarded();
+
     void PlayThread();
 
     void NotifyStopped();

@@ -25,6 +25,11 @@ AVVideoDecoder::~AVVideoDecoder()
 
 int AVVideoDecoder::open(Bambu_StreamInfo const &info)
 {
+    if (!codec_ctx_)
+        return -1;
+    if (info.type != VIDE || info.format.video.width <= 0 || info.format.video.height <= 0 || info.format.video.frame_rate <= 0)
+        return -1;
+
     auto codec_id = info.sub_type == AVC1 ? AV_CODEC_ID_H264 : AV_CODEC_ID_MJPEG;
     auto codec    = avcodec_find_decoder(codec_id);
     if (codec == nullptr) {
@@ -47,6 +52,9 @@ int AVVideoDecoder::open(Bambu_StreamInfo const &info)
 
 int AVVideoDecoder::decode(const Bambu_Sample &sample)
 {
+    if (sample.size <= 0 || sample.buffer == nullptr)
+        return -1;
+
     int ret = -1;
     AVPacket *pkt = av_packet_alloc();
     if (!pkt) {

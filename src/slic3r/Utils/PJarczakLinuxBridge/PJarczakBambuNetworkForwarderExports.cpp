@@ -540,9 +540,15 @@ PJBRIDGE_EXPORT int Bambu_ReadSample(Bambu_Tunnel tunnel, Bambu_Sample* sample)
     cached.buffer = reply.binary;
     cached.itrack = s.value("itrack", 0);
     cached.size = s.value("size", 0);
+    if (cached.size < 0)
+        cached.size = 0;
+    if (cached.size > static_cast<int>(cached.buffer.size()))
+        cached.size = static_cast<int>(cached.buffer.size());
     cached.flags = s.value("flags", 0);
     cached.decode_time = s.value("decode_time", 0ULL);
     t->sample_queue.push_back(std::move(cached));
+    while (t->sample_queue.size() > 4)
+        t->sample_queue.pop_front();
 
     auto& front = t->sample_queue.back();
     sample->itrack = front.itrack;

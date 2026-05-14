@@ -2,6 +2,7 @@
 #include "AVVideoDecoder.hpp"
 #include "I18N.hpp"
 #include "libslic3r/Utils.hpp"
+#include <exception>
 #include <boost/log/trivial.hpp>
 #include <wx/dcclient.h>
 #ifdef __WIN32__
@@ -27,7 +28,7 @@ struct StaticBambuLib : BambuLib
 wxMediaCtrl3::wxMediaCtrl3(wxWindow *parent)
     : wxWindow(parent, wxID_ANY)
     , BambuLib(StaticBambuLib::get(this))
-    , m_thread([this] { PlayThread(); })
+    , m_thread([this] { PlayThreadGuarded(); })
 {
     SetBackgroundColour("#000001ff");
 }
@@ -112,10 +113,22 @@ wxSize wxMediaCtrl3::DoGetBestSize() const
 
 static void adjust_frame_size(wxSize & frame, wxSize const & video, wxSize const & window)
 {
+    if (video.x <= 0 || video.y <= 0 || window.x <= 0 || window.y <= 0) {
+        frame = wxDefaultSize;
+        return;
+    }
     if (video.x * window.y < video.y * window.x)
         frame = { video.x * window.y / video.y, window.y };
     else
         frame = { window.x, video.y * window.x / video.x };
+}
+
+static bool valid_video_stream(Bambu_StreamInfo const &info)
+{
+    return info.type == VIDE
+        && info.format.video.width > 0
+        && info.format.video.height > 0
+        && info.format.video.frame_rate > 0;
 }
 
 void wxMediaCtrl3::paintEvent(wxPaintEvent &evt)
@@ -150,9 +163,12 @@ void wxMediaCtrl3::DoSetSize(int x, int y, int width, int height, int sizeFlags)
 {
     wxWindow::DoSetSize(x, y, width, height, sizeFlags);
     if (sizeFlags == wxSIZE_USE_EXISTING) return;
-    wxMediaCtrl_OnSize(this, m_video_size, width, height);
     std::unique_lock<std::mutex> lk(m_mutex);
-    adjust_frame_size(m_frame_size, m_video_size, GetSize());
+    auto video_size = m_video_size;
+    adjust_frame_size(m_frame_size, video_size, GetSize());
+    lk.unlock();
+    if (video_size.x > 0 && video_size.y > 0)
+        wxMediaCtrl_OnSize(this, video_size, width, height);
     Refresh();
 }
 
@@ -185,6 +201,27 @@ void wxMediaCtrl3::bambu_log(void *ctx, int level, tchar const *msg2)
     BOOST_LOG_TRIVIAL(info) << msg.ToUTF8().data();
 }
 
+void wxMediaCtrl3::PlayThreadGuarded()
+{
+    try {
+        PlayThread();
+    } catch (std::exception const &e) {
+        BOOST_LOG_TRIVIAL(error) << "wxMediaCtrl3 live view worker stopped after exception: " << e.what();
+        std::unique_lock<std::mutex> lk(m_mutex);
+        m_error = -1;
+        m_frame_size = wxDefaultSize;
+        m_video_size = wxDefaultSize;
+        NotifyStopped();
+    } catch (...) {
+        BOOST_LOG_TRIVIAL(error) << "wxMediaCtrl3 live view worker stopped after unknown exception";
+        std::unique_lock<std::mutex> lk(m_mutex);
+        m_error = -1;
+        m_frame_size = wxDefaultSize;
+        m_video_size = wxDefaultSize;
+        NotifyStopped();
+    }
+}
+
 void wxMediaCtrl3::PlayThread()
 {
     using namespace std::chrono_literals;
@@ -210,7 +247,9 @@ void wxMediaCtrl3::PlayThread()
 
         lk.unlock();
         Bambu_Tunnel tunnel = nullptr;
-        int error = Bambu_Create(&tunnel, m_url->BuildURI().ToUTF8());
+        int error = Bambu_Create(&tunnel, url->BuildURI().ToUTF8());
+        if (error == 0 && tunnel == nullptr)
+            error = -1;
         if (error == 0) {
             Bambu_SetLogger(tunnel, &wxMediaCtrl3::bambu_log, this);
             error = Bambu_Open(tunnel);
@@ -219,9 +258,9 @@ void wxMediaCtrl3::PlayThread()
 
             else if (error == -2)
             {
-                m_error = error;
                 BOOST_LOG_TRIVIAL(info) << "MediaPlayCtrl::DLL load error ";
                 lk.lock();
+                m_error = error;
                 NotifyStopped();
                 continue;
             }
@@ -237,19 +276,30 @@ void wxMediaCtrl3::PlayThread()
             error = Bambu_StartStream(tunnel, true);
             lk.lock();
         }
-        Bambu_StreamInfo info;
+        Bambu_StreamInfo info{};
         if (error == 0)
             error = Bambu_GetStreamInfo(tunnel, 0, &info);
         AVVideoDecoder decoder;
         int minFrameDuration = 0;
         if (error == 0) {
-            decoder.open(info);
+            if (!valid_video_stream(info)) {
+                BOOST_LOG_TRIVIAL(error) << "wxMediaCtrl3 invalid video stream info: type=" << int(info.type)
+                                         << ", width=" << info.format.video.width
+                                         << ", height=" << info.format.video.height
+                                         << ", frame_rate=" << info.format.video.frame_rate;
+                error = -1;
+            }
+        }
+        if (error == 0) {
+            error = decoder.open(info);
+        }
+        if (error == 0) {
             m_video_size = { info.format.video.width, info.format.video.height };
             adjust_frame_size(m_frame_size, m_video_size, GetSize());
             minFrameDuration = 800 / info.format.video.frame_rate; // 80%
             NotifyStopped();
         }
-        Bambu_Sample sample;
+        Bambu_Sample sample{};
         while (error == 0) {
             lk.unlock();
             error = Bambu_ReadSample(tunnel, &sample);
@@ -265,17 +315,23 @@ void wxMediaCtrl3::PlayThread()
                 lk.lock();
             }
             if (error == 0) {
+                if (sample.size <= 0 || sample.buffer == nullptr)
+                    continue;
                 auto frame_size = m_frame_size;
                 lk.unlock();
-                decoder.decode(sample);
+                error = decoder.decode(sample);
 #ifdef _WIN32
                 wxBitmap bm;
-                decoder.toWxBitmap(bm, frame_size);
+                if (error == 0)
+                    decoder.toWxBitmap(bm, frame_size);
 #else
                 wxImage bm;
-                decoder.toWxImage(bm, frame_size);
+                if (error == 0)
+                    decoder.toWxImage(bm, frame_size);
 #endif
                 lk.lock();
+                if (error != 0)
+                    continue;
                 if (m_url != url) {
                     error = 1;
                     break;
